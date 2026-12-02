@@ -696,15 +696,10 @@ function showDayNotification(week, day, force) {
 async function loadModule({ forceNotification = false } = {}) {
   const weekNumber = parseInt(document.getElementById('weekSelector')?.value, 10) || 1;
   const completionButton = document.getElementById('markCompleteBtn');
-  if (completionButton) {
-    // Reflect whether this week is already complete so the button
-    // doesn't invite a re-submission of a week that's already done.
-    const alreadyDone = (typeof window.COMPLETED_WEEKS !== 'undefined' &&
-      window.COMPLETED_WEEKS.has(weekNumber));
-    completionButton.disabled = alreadyDone;
-    completionButton.innerHTML = alreadyDone
-      ? '<i class="fas fa-check-circle" aria-hidden="true"></i> Already completed ✓'
-      : '<i class="fas fa-check-circle" aria-hidden="true"></i> Mark as Complete (+30 pts)';
+  if (completionButton && typeof window.updateCompletionButton === 'function') {
+    // Reflect whether this day / week is already complete so the button
+    // doesn't invite a duplicate completion.
+    window.updateCompletionButton();
   }
 
   const weeks = getCurriculumWeeks(await fetchCurriculumData());
@@ -916,50 +911,62 @@ async function markModuleComplete() {
   const week = parseInt(weekSelector?.value, 10) || 1;
   const day  = parseInt(daySelector?.value, 10)  || 1;
   if (typeof submitMetric !== 'function') return;
-  const result = await submitMetric('module', { week });
+
+  const result = await submitMetric('module', { week, day });
   if (!result) {
     const button = document.getElementById('markCompleteBtn');
     if (button) button.innerHTML = 'Could not save completion — try again';
     return;
   }
-  const button = document.getElementById('markCompleteBtn');
-  if (button) {
-    button.innerHTML = `<i class="fas fa-check-circle" aria-hidden="true"></i> ${result.already_completed ? 'Already completed ✓' : 'Completed ✓'}`;
-    button.disabled = true;
-  }
 
-  // Keep the local completed-weeks set in sync so the button state is
-  // correct the next time this week is visited, and so the
-  // "already completed" check works without a server round-trip.
-  if (typeof window !== 'undefined' && typeof window.setCompletedWeeks === 'function') {
-    try {
-      const data = await window.api('/program/modules-completed');
-      window.setCompletedWeeks(data.completed_weeks || []);
-    } catch (err) {
-      console.warn('[markModuleComplete/modules-completed]', err.message);
-      window.COMPLETED_WEEKS = window.COMPLETED_WEEKS || new Set();
-      window.COMPLETED_WEEKS.add(week);
+  // Keep the local completed-week/day sets in sync so the button and
+  // day selector reflect the new state without waiting for a reload.
+  try {
+    const data = await window.api('/program/modules-completed');
+    window.setCompletedWeeks(data.completed_weeks || [], data.completed_days || {});
+  } catch (err) {
+    console.warn('[markModuleComplete/modules-completed]', err.message);
+    if (window.COMPLETED_DAYS instanceof Map) {
+      const days = window.COMPLETED_DAYS.get(week) || new Set();
+      days.add(day);
+      window.COMPLETED_DAYS.set(week, days);
+      if (days.size >= 7 && window.COMPLETED_WEEKS instanceof Set) {
+        window.COMPLETED_WEEKS.add(week);
+      }
     }
   }
 
-  // Auto-advance: the "Mark as Complete" button closes out the entire
-  // week, not just the current day — the server records
-  // metric_type=module with metadata.week, and the dedup check is
-  // week-level. So advancing one day at a time would land on Day 2 of
-  // the SAME week, which is now already complete and shows
-  // "Already completed" for every remaining day (3, 4, 5, 6, 7).
-  // Skip straight to Day 1 of the following week instead.
+  if (typeof window.updateCompletionButton === 'function') window.updateCompletionButton();
+
+  // Auto-advance one day at a time: the "Mark as Complete" button now
+  // closes out only the selected day. Skip days that are already done
+  // so the participant lands on the next unfinished lesson.
   if (!result.already_completed) {
-    let nextWeek = week + 1;
-    let nextDay  = 1;
+    let nextWeek = week;
+    let nextDay  = day + 1;
+    if (nextDay > 7) {
+      nextWeek = week + 1;
+      nextDay  = 1;
+    }
+
+    while (nextWeek <= 12 &&
+           typeof window.isDayComplete === 'function' &&
+           window.isDayComplete(nextWeek, nextDay)) {
+      nextDay += 1;
+      if (nextDay > 7) {
+        nextWeek += 1;
+        nextDay  = 1;
+      }
+    }
+
     if (nextWeek <= 12) {
       if (weekSelector) weekSelector.value = String(nextWeek);
       if (daySelector)  daySelector.value  = String(nextDay);
       loadModule();
-    } else if (nextWeek > 12) {
+    } else if (typeof window.loadLeaderboard === 'function') {
       // Closed out the programme — refresh the leaderboard so the
       // newly-earned completion points show up for everyone.
-      if (typeof window.loadLeaderboard === 'function') window.loadLeaderboard();
+      window.loadLeaderboard();
     }
   }
 }

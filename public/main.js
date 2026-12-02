@@ -51,34 +51,89 @@ const OFFLINE_METRIC_QUEUE_KEY = 'dg_pending_metrics';
 // ── Local UI state ───────────────────────────────────────────
 let waterCount = 0;
 let todayLogs  = { food: 0, water: 0, activity: 0, weight: 0 };
-// Set of curriculum weeks the user has actually marked complete,
-// used to keep the "Mark as Complete" button in sync across the app.
+// Curriculum completion state: weeks whose seven days are all done
+// (COMPLETED_WEEKS) and the per-day detail (COMPLETED_DAYS).
 // Exposed on window so modules.js (loaded after this file) can read
 // and update it without reaching into this module's closure.
 let COMPLETED_WEEKS = new Set();
+let COMPLETED_DAYS = new Map(); // week -> Set(days 1..7)
 window.COMPLETED_WEEKS = COMPLETED_WEEKS;
+window.COMPLETED_DAYS = COMPLETED_DAYS;
 
-function setCompletedWeeks(weeks = []) {
+function setCompletedDays(daysByWeek = {}) {
+  const map = new Map();
+  Object.keys(daysByWeek || {}).forEach(key => {
+    const week = Number(key);
+    if (!Number.isInteger(week) || week < 1 || week > 12) return;
+    const days = new Set((daysByWeek[key] || [])
+      .map(Number)
+      .filter(day => Number.isInteger(day) && day >= 1 && day <= 7));
+    if (days.size) map.set(week, days);
+  });
+  COMPLETED_DAYS = map;
+  window.COMPLETED_DAYS = COMPLETED_DAYS;
+}
+
+function isDayComplete(week, day) {
+  const days = COMPLETED_DAYS.get(Number(week));
+  return !!days && days.has(Number(day));
+}
+window.isDayComplete = isDayComplete;
+
+function setCompletedWeeks(weeks = [], daysByWeek = null) {
   COMPLETED_WEEKS = new Set((weeks || []).map(Number).filter(Number.isInteger));
   // Keep window.COMPLETED_WEEKS pointing at the same Set object so
   // modules.js's `window.COMPLETED_WEEKS.has(...)` reads stay live.
   window.COMPLETED_WEEKS = COMPLETED_WEEKS;
-  const button = document.getElementById('markCompleteBtn');
-  if (button) {
-    const currentWeek = parseInt(document.getElementById('weekSelector')?.value, 10) || 1;
-    if (COMPLETED_WEEKS.has(currentWeek)) {
-      button.innerHTML = '<i class="fas fa-check-circle" aria-hidden="true"></i> Already completed ✓';
-      button.disabled = true;
-    } else {
-      button.innerHTML = '<i class="fas fa-check-circle" aria-hidden="true"></i> Mark as Complete (+30 pts)';
-      button.disabled = false;
-    }
-  }
+  if (daysByWeek) setCompletedDays(daysByWeek);
+
+  updateCompletionButton();
   // Keep the "N of 12 modules completed" display and the greyed-out
   // week selector in sync whenever the completed set changes.
   renderModulesCompleted();
   renderCourseProgress();
 }
+
+function updateCompletionButton() {
+  const button = document.getElementById('markCompleteBtn');
+  if (!button) return;
+
+  const week = parseInt(document.getElementById('weekSelector')?.value, 10) || 1;
+  const day  = parseInt(document.getElementById('daySelector')?.value, 10)  || 1;
+  const weekDone = COMPLETED_WEEKS.has(week);
+  const dayDone  = weekDone || isDayComplete(week, day);
+
+  button.disabled = dayDone;
+  if (weekDone) {
+    button.innerHTML = `<i class="fas fa-check-circle" aria-hidden="true"></i> Week ${week} complete ✓`;
+  } else if (dayDone) {
+    button.innerHTML = `<i class="fas fa-check-circle" aria-hidden="true"></i> Day ${day} completed ✓`;
+  } else {
+    const days = COMPLETED_DAYS.get(week) || new Set();
+    const willFinishWeek = days.size + 1 >= 7;
+    button.innerHTML = `<i class="fas fa-check-circle" aria-hidden="true"></i> ` +
+      (willFinishWeek ? `Finish Week ${week} (+30 pts)` : `Mark Day ${day} Complete`);
+  }
+
+  renderDaySelector();
+}
+
+function renderDaySelector() {
+  const selector = document.getElementById('daySelector');
+  if (!selector) return;
+
+  const week = parseInt(document.getElementById('weekSelector')?.value, 10) || 1;
+  const days = COMPLETED_DAYS.get(week) || new Set();
+  const weekDone = COMPLETED_WEEKS.has(week);
+
+  Array.from(selector.options).forEach(option => {
+    const day = parseInt(option.value, 10);
+    const base = `Day ${day}`;
+    const label = weekDone || days.has(day) ? `${base} ✓` : base;
+    if (option.textContent !== label) option.textContent = label;
+  });
+}
+window.updateCompletionButton = updateCompletionButton;
 
 // ═══════════════════════════════════════════════════════════════
 // BOOT
@@ -714,7 +769,9 @@ async function loadCurrentWeek() {
     // real state instead of always looking clickable.
     try {
       const completed = await api('/program/modules-completed');
-      if (typeof setCompletedWeeks === 'function') setCompletedWeeks(completed.completed_weeks || []);
+      if (typeof setCompletedWeeks === 'function') {
+        setCompletedWeeks(completed.completed_weeks || [], completed.completed_days || {});
+      }
     } catch (err) {
       console.warn('[loadCurrentWeek/modules-completed]', err.message);
     }
@@ -743,7 +800,7 @@ function renderModulesCompleted() {
   if (detail) {
     detail.textContent = list.length
       ? `Completed: Week ${list.join(', Week ')}.`
-      : 'No modules marked complete yet — pick a week and choose "Mark as Complete".';
+      : 'No weeks finished yet — complete all 7 days of a week to finish it.';
   }
 
   // Grey out completed weeks in the selector so a participant can't
@@ -1016,6 +1073,9 @@ async function flushOfflineMetrics() {
   const remaining = [];
   for (const item of queue) {
     const { queued_at, ...payload } = item;
+    // Drop legacy week-level module completions queued by an older
+    // bundle — the server now requires a day and would reject them.
+    if (payload.metric_type === 'module' && (payload.day === undefined || payload.day === null)) continue;
     try {
       await api('/metrics/log', 'POST', payload);
     } catch (error) {

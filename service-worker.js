@@ -1,4 +1,4 @@
-const CACHE_NAME = 'diashield-v9';
+const CACHE_NAME = 'diashield-v10';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -32,6 +32,10 @@ const ASSETS_TO_CACHE = [
   '/Images/week4-day3.png',
   '/Images/week6-day3.png'
 ];
+
+// Code bundles change with every deploy; always prefer the network for
+// them so a stale cache can never keep an old client bundle alive.
+const NETWORK_FIRST_ASSETS = ['/main.js', '/modules.js'];
 
 // Cache the app shell during installation; one unavailable optional asset must not block install.
 // 1. Install Event - Cache Core Assets
@@ -78,6 +82,21 @@ self.addEventListener('fetch', (e) => {
   // Curriculum content changes without a new app version, so always prefer
   // the network for it and keep the last good copy as offline fallback.
   if (requestUrl.pathname.endsWith('/curriculum.json')) {
+    e.respondWith(
+      fetch(e.request)
+        .then(response => {
+          if (response.ok) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then(cache => cache.put(e.request, copy));
+          }
+          return response;
+        })
+        .catch(() => caches.match(e.request))
+    );
+    return;
+  }
+
+  if (NETWORK_FIRST_ASSETS.includes(requestUrl.pathname)) {
     e.respondWith(
       fetch(e.request)
         .then(response => {

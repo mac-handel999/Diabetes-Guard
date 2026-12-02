@@ -193,6 +193,69 @@ const DAILY_METRIC_CAP = {
   weekly_challenge: 1,
 };
 
+/** Days in each curriculum week (Monday–Sunday). */
+const CURRICULUM_DAYS_PER_WEEK = 7;
+
+/**
+ * Accounts enrolled on/after this instant were affected by the old
+ * week-level "Mark as Complete" bug, so a legacy row (no `day`) from
+ * one of those accounts is only trusted as a Day 1 completion. Older
+ * accounts keep their legacy week-level completions.
+ */
+const LEGACY_WEEK_CUTOFF = new Date('2026-11-18T00:00:00.000Z').getTime();
+
+/**
+ * Curriculum completion is recorded per DAY (`metadata: { week, day }`).
+ * Legacy rows written before day-level tracking only carry `metadata.week`;
+ * those are treated as the whole week being complete for accounts that
+ * predate the bug, and as Day 1 for newer accounts.
+ *
+ * Returns Map<week, Set<day>>.
+ */
+function completedDaysByWeek(rows, enrolledAt) {
+  const byWeek = new Map();
+  const trustLegacyWeek = !Number.isFinite(enrolledAt) || enrolledAt < LEGACY_WEEK_CUTOFF;
+
+  (rows || []).forEach(row => {
+    const metadata = row?.metadata || {};
+    const week = Number(metadata.week);
+    if (!Number.isInteger(week) || week < 1 || week > 12) return;
+
+    if (!byWeek.has(week)) byWeek.set(week, new Set());
+
+    const rawDay = metadata.day;
+    const day = rawDay === undefined || rawDay === null ? null : Number(rawDay);
+
+    if (Number.isInteger(day) && day >= 1 && day <= CURRICULUM_DAYS_PER_WEEK) {
+      byWeek.get(week).add(day);
+    } else if (trustLegacyWeek) {
+      // Legacy week-level completion — every day counts as done.
+      for (let d = 1; d <= CURRICULUM_DAYS_PER_WEEK; d += 1) {
+        byWeek.get(week).add(d);
+      }
+    } else {
+      // Buggy week-level row from a new account — assume Day 1 only.
+      byWeek.get(week).add(1);
+    }
+  });
+
+  return byWeek;
+}
+
+/** Distinct weeks where every day has been completed. */
+function completedWeeksFromRows(rows, enrolledAt) {
+  const weeks = new Set();
+  completedDaysByWeek(rows, enrolledAt).forEach((days, week) => {
+    if (days.size >= CURRICULUM_DAYS_PER_WEEK) weeks.add(week);
+  });
+  return weeks;
+}
+
+/** Completed days for one week, including legacy week-level rows. */
+function completedDaysForWeek(rows, week, enrolledAt) {
+  return completedDaysByWeek(rows, enrolledAt).get(Number(week)) || new Set();
+}
+
 /** All badge definitions + their unlock conditions */
 const BADGE_RULES = [
   // First Healthy Log — must be an actual food / water / activity /
@@ -735,7 +798,21 @@ app.post('/api/v1/metrics/log', verifyJWT, async (req, res) => {
       (!Number.isInteger(Number(extra.week)) || Number(extra.week) < 1 || Number(extra.week) > 12)) {
     return res.status(400).json({ error: 'A valid curriculum week is required to record completion.' });
   }
-  if (metric_type === 'module') extra.week = Number(extra.week);
+  if (metric_type === 'module') {
+    // Day-level completion is mandatory. Older cached clients used to
+    // post only { week }, which marked all seven days complete; reject
+    // that payload so a stale bundle can never corrupt progress again.
+    if (extra.day === undefined || extra.day === null || String(extra.day).trim() === '') {
+      return res.status(400).json({
+        error: 'A curriculum day is required to record completion. Please refresh the app and try again.',
+      });
+    }
+    extra.week = Number(extra.week);
+    extra.day = Number(extra.day);
+    if (!Number.isInteger(extra.day) || extra.day < 1 || extra.day > CURRICULUM_DAYS_PER_WEEK) {
+      return res.status(400).json({ error: 'A valid curriculum day is required to record completion.' });
+    }
+  }
 
   // Health-log types must carry an actual value. Without this guard a
   // click on the tracker button with no data entered still lands a log
@@ -755,17 +832,33 @@ app.post('/api/v1/metrics/log', verifyJWT, async (req, res) => {
   }
 
   try {
+    let moduleWeekCompleted = false;
+    let enrolledAt = NaN;
+
     if (metric_type === 'module') {
-      const { data: existingCompletion, error: completionError } = await supabase
-        .from('research_analytics')
-        .select('id')
-        .eq('user_id', uid)
-        .eq('metric_type', 'module')
-        .contains('metadata', { week: Number(extra.week) })
-        .limit(1)
+      const { data: profileRow } = await supabase
+        .from('profiles')
+        .select('enrolled_at')
+        .eq('id', uid)
         .maybeSingle();
+      enrolledAt = profileRow?.enrolled_at ? new Date(profileRow.enrolled_at).getTime() : NaN;
+
+      const { data: existingRows, error: completionError } = await supabase
+        .from('research_analytics')
+        .select('metadata')
+        .eq('user_id', uid)
+        .eq('metric_type', 'module');
       if (completionError) throw completionError;
-      if (existingCompletion) return res.json({ success: true, already_completed: true });
+
+      const completedDays = completedDaysForWeek(existingRows, extra.week, enrolledAt);
+
+      if (completedDays.has(extra.day)) {
+        return res.json({ success: true, already_completed: true });
+      }
+
+      // The 30-point module bonus is awarded when the final day of the
+      // week is completed, not for every single day.
+      moduleWeekCompleted = completedDays.size + 1 >= CURRICULUM_DAYS_PER_WEEK;
     }
 
     // ── 0. Count today's point-earning logs of this type so far,
@@ -785,6 +878,13 @@ app.post('/api/v1/metrics/log', verifyJWT, async (req, res) => {
     // for everything else, 0 once the daily cap for that type is hit.
     let pts = overCap ? 0 : (POINTS_MAP[metric_type] ?? 10);
     if (metric_type === 'quiz' && correct === false) pts = 0;
+    if (metric_type === 'module') {
+      // Day-level completions earn nothing; the weekly bonus is only
+      // paid once, when day 7 closes the week. It bypasses the per-day
+      // cap because the cap counts every module log, including the
+      // free day-completion entries.
+      pts = moduleWeekCompleted ? (POINTS_MAP.module ?? 30) : 0;
+    }
 
     // ── 1. Insert the log entry (always recorded, even over cap —
     //        history should reflect what actually happened) ──────
@@ -864,12 +964,7 @@ app.post('/api/v1/metrics/log', verifyJWT, async (req, res) => {
         .select('metadata')
         .eq('user_id', uid)
         .eq('metric_type', 'module');
-      const completedWeeks = new Set(
-        (modRows || [])
-          .map(r => Number(r?.metadata?.week))
-          .filter(w => Number.isInteger(w) && w >= 1 && w <= 12)
-      );
-      nextModules = completedWeeks.size;
+      nextModules = completedWeeksFromRows(modRows, enrolledAt).size;
     }
     if (['challenge', 'daily_challenge', 'weekly_challenge'].includes(metric_type)) {
       const { data: chRows } = await supabase
@@ -1075,25 +1170,42 @@ app.get('/api/v1/program/week', verifyJWT, async (req, res) => {
 
 /**
  * GET /api/v1/program/modules-completed
- * Returns the distinct curriculum weeks this user has marked complete,
- * derived from the research_analytics log table — the source of truth
- * for "did this participant actually finish week N?".
+ * Returns per-day completion plus the distinct curriculum weeks whose
+ * seven days are all complete, derived from the research_analytics log
+ * table — the source of truth for "did this participant finish week N?".
+ * Legacy rows that only carry a week are treated as the whole week.
  */
 app.get('/api/v1/program/modules-completed', verifyJWT, async (req, res) => {
   try {
-    const { data: rows, error } = await supabase
-      .from('research_analytics')
-      .select('metadata')
-      .eq('user_id', req.user.id)
-      .eq('metric_type', 'module');
+    const [{ data: rows, error }, { data: profileRow }] = await Promise.all([
+      supabase
+        .from('research_analytics')
+        .select('metadata')
+        .eq('user_id', req.user.id)
+        .eq('metric_type', 'module'),
+      supabase
+        .from('profiles')
+        .select('enrolled_at')
+        .eq('id', req.user.id)
+        .maybeSingle(),
+    ]);
     if (error) throw error;
 
-    const completedWeeks = new Set(
-      (rows || [])
-        .map(row => Number(row?.metadata?.week))
-        .filter(week => Number.isInteger(week) && week >= 1 && week <= 12)
-    );
-    return res.json({ modules_complete: completedWeeks.size, completed_weeks: Array.from(completedWeeks).sort((a, b) => a - b) });
+    const enrolledAt = profileRow?.enrolled_at ? new Date(profileRow.enrolled_at).getTime() : NaN;
+    const byWeek = completedDaysByWeek(rows, enrolledAt);
+    const completedWeeks = new Set();
+    const completedDays = {};
+
+    byWeek.forEach((days, week) => {
+      completedDays[week] = Array.from(days).sort((a, b) => a - b);
+      if (days.size >= CURRICULUM_DAYS_PER_WEEK) completedWeeks.add(week);
+    });
+
+    return res.json({
+      modules_complete: completedWeeks.size,
+      completed_weeks: Array.from(completedWeeks).sort((a, b) => a - b),
+      completed_days: completedDays,
+    });
   } catch (err) {
     console.error('[program/modules-completed]', err.message);
     return res.status(500).json({ error: 'Could not load completed modules.' });
@@ -1190,10 +1302,10 @@ function buildAdminAlertCandidates(profiles, logs, progressRows) {
       addAlert('inactive', profile, lastActivityAt, triggerAt, `No recorded PWA activity for ${inactiveDays} days.`);
     }
 
-    const completedWeeks = new Set(userLogs
-      .filter(log => log.metric_type === 'module')
-      .map(log => Number(log.metadata?.week))
-      .filter(week => Number.isInteger(week) && week >= 1 && week <= 12));
+    const completedWeeks = completedWeeksFromRows(
+      userLogs,
+      profile.enrolled_at ? new Date(profile.enrolled_at).getTime() : NaN
+    );
     const progress = progressByUser.get(profile.id) || {};
     const enrolledAt = profile.enrolled_at ? new Date(profile.enrolled_at).getTime() : NaN;
     const timelineWeek = Number.isFinite(enrolledAt)
@@ -1282,12 +1394,11 @@ app.get('/api/v1/admin/overview', verifyAdmin, async (req, res) => {
         ? Math.min(12, Math.max(1, Math.floor(Math.max(0, Date.now() - enrolledAt) / (7 * 86400000)) + 1))
         : 1;
       const currentWeek = Math.max(timelineWeek, Number(progress.current_week) || 1);
-      const completedWeeks = new Set(userLogs
-        .filter(log => log.metric_type === 'module')
-        .map(log => Number(log.metadata?.week))
-        .filter(week => Number.isInteger(week) && week >= 1 && week <= 12));
-      const legacyCompletions = userLogs.filter(log => log.metric_type === 'module').length;
-      const moduleCompleted = completedWeeks.size || progress.modules_complete || legacyCompletions;
+      const completedWeeks = completedWeeksFromRows(
+        userLogs,
+        profile.enrolled_at ? new Date(profile.enrolled_at).getTime() : NaN
+      );
+      const moduleCompleted = completedWeeks.size || Number(progress.modules_complete) || 0;
       const openedModules = new Set(userLogs
         .filter(log => log.metric_type === 'module_opened')
         .map(log => {
@@ -1329,11 +1440,24 @@ app.get('/api/v1/admin/overview', verifyAdmin, async (req, res) => {
       };
     });
 
+    const enrolledAtByUser = new Map(profiles.map(profile => [
+      profile.id,
+      profile.enrolled_at ? new Date(profile.enrolled_at).getTime() : NaN,
+    ]));
+
     const weekMetrics = Array.from({ length: 12 }, (_, index) => {
       const week = index + 1;
       const weekLogs = logs.filter(log => Number(log.metadata?.week) === week);
       const opened = new Set(weekLogs.filter(log => log.metric_type === 'module_opened').map(log => log.user_id)).size;
-      const completed = new Set(weekLogs.filter(log => log.metric_type === 'module').map(log => log.user_id)).size;
+      const moduleRowsByUser = new Map();
+      weekLogs.filter(log => log.metric_type === 'module').forEach(log => {
+        if (!moduleRowsByUser.has(log.user_id)) moduleRowsByUser.set(log.user_id, []);
+        moduleRowsByUser.get(log.user_id).push(log);
+      });
+      let completed = 0;
+      moduleRowsByUser.forEach((rows, userId) => {
+        if (completedWeeksFromRows(rows, enrolledAtByUser.get(userId)).has(week)) completed += 1;
+      });
       const quizzes = weekLogs.filter(log => log.metric_type === 'quiz');
       const quizParticipants = new Set(quizzes.map(log => log.user_id)).size;
       const activities = new Set(weekLogs.filter(log => ['activity', 'food', 'water', 'weight', 'behaviour'].includes(log.metric_type)).map(log => log.user_id)).size;
